@@ -2,6 +2,8 @@
 
 ### Unreleased
 
+* What is not a modbus TCP request is closed and never sent to the device
+* `allowed_clients` option: only these addresses and networks may connect
 * Cache for reads, per client (`cache_ttl`, `clients`): repeated and simultaneous reads reach the device once
 * Client priorities: a `high` client is served before waiting others
 * `attempts` option: how often a request is tried (default 2, as before)

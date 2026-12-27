@@ -12,6 +12,7 @@ import asyncio
 import pathlib
 import itertools
 import collections
+import ipaddress
 import argparse
 import warnings
 import contextlib
@@ -44,6 +45,22 @@ MAX_CACHE_ENTRIES = 4096
 
 # modbus exception code: gateway target device failed to respond
 GATEWAY_TARGET_FAILED = 0x0B
+
+# modbus TCP: the protocol id is always 0 and the length field counts the
+# unit id plus at most 253 bytes of function code and data
+MODBUS_PROTOCOL_ID = b"\x00\x00"
+MIN_LENGTH = 2
+MAX_LENGTH = 254
+
+
+def parse_networks(values):
+    """Addresses and networks (CIDR) which are allowed to connect"""
+    if isinstance(values, str):
+        values = [values]
+    return [
+        ipaddress.ip_network(str(value).strip(), strict=False)
+        for value in values or ()
+    ]
 
 
 def parse_priority(value):
@@ -202,7 +219,26 @@ class Client(Connection):
         host = str(peer[0])
         # IPv4 client on a dual stack socket
         self.host = host[7:] if host.startswith("::ffff:") else host
+        self.not_modbus = False
         self.log.info("new client connection")
+
+    async def _read(self):
+        """Read a request and make sure that it is modbus TCP
+
+        A web browser, a port scanner or a health check on the modbus port
+        must never reach the device: it would wait for a reply which never
+        comes and block all the other clients for that time.
+        """
+        header = await self.reader.readexactly(6)
+        size = int.from_bytes(header[4:], "big")
+        if header[2:4] != MODBUS_PROTOCOL_ID or not MIN_LENGTH <= size <= MAX_LENGTH:
+            self.not_modbus = True
+            self.log.warning("not a modbus request (header %s)", header.hex())
+            await self.close()
+            return None
+        request = header + await self.reader.readexactly(size)
+        self.log.debug("received %r", request)
+        return request
 
 
 class ModBus(Connection):
@@ -239,6 +275,7 @@ class ModBus(Connection):
                 self.cache_ttl if ttl is None else float(ttl),
                 parse_priority(options.get("priority")),
             )
+        self.allowed_clients = parse_networks(config.get("allowed_clients"))
         self.stats_interval = float(config.get("stats_interval") or 0)
         self.max_cache_ttl = max(
             [self.cache_ttl] + [ttl for ttl, _ in self.clients.values()]
@@ -392,6 +429,19 @@ class ModBus(Connection):
             reply = bytes(data[:2]) + reply[2:]
         return reply
 
+    def allowed(self, host):
+        """May this client address connect? Without a list everybody may"""
+        if not self.allowed_clients:
+            return True
+        try:
+            address = ipaddress.ip_address(host.split("%")[0])
+        except ValueError:
+            return False
+        return any(
+            address.version == network.version and address in network
+            for network in self.allowed_clients
+        )
+
     def client_settings(self, host):
         """Return (cache time to live, priority) for the given client address"""
         default = self.cache_ttl, PRIORITIES["normal"]
@@ -485,10 +535,16 @@ class ModBus(Connection):
 
     async def handle_client(self, reader, writer):
         async with Client(reader, writer) as client:
+            if not self.allowed(client.host):
+                self._stats["refused"] += 1
+                client.log.warning("refused: not in allowed_clients")
+                return
             cache_ttl, priority = self.client_settings(client.host)
             while True:
                 request = await client.read()
                 if not request:
+                    if client.not_modbus:
+                        self._stats["rejected"] += 1
                     break
                 request = self._transform_request(request)
                 reply = await self.handle_request(request, cache_ttl, priority)
@@ -517,6 +573,11 @@ class ModBus(Connection):
             await self.start()
         async with self.server:
             self.log.info("Ready to accept requests on %s:%d", self.host, self.port)
+            if self.allowed_clients:
+                self.log.info(
+                    "only these clients may connect: %s",
+                    ", ".join(str(network) for network in self.allowed_clients),
+                )
             if self.max_cache_ttl > 0:
                 self.log.info(
                     "cache: %ss by default; client settings (cache s, priority): %s",
@@ -540,7 +601,8 @@ class ModBus(Connection):
             self.log.info(
                 "last %ds: %d requests, %d from cache, %d shared, "
                 "%d sent to device (busy %d%% of the time), "
-                "%d late replies discarded, %d error replies",
+                "%d late replies discarded, %d error replies, "
+                "%d bad requests rejected, %d clients refused",
                 self.stats_interval,
                 stats["requests"],
                 stats["cached"],
@@ -549,6 +611,8 @@ class ModBus(Connection):
                 round(100 * busy / self.stats_interval),
                 stats["discarded"],
                 stats["errors"],
+                stats["rejected"],
+                stats["refused"],
             )
 
 

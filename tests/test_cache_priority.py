@@ -13,7 +13,7 @@ import asyncio
 import pytest
 import pytest_asyncio
 
-from modbus_proxy import ModBus, PriorityLock, parse_priority
+from modbus_proxy import ModBus, PriorityLock, parse_networks, parse_priority
 
 
 def read_request(tid, address=1, count=2, unit=1, function=3):
@@ -425,3 +425,95 @@ async def test_exception_reply_with_wrong_length(device, bridge):
     assert first == b"\x00\x01\x00\x00\x00\x03\x01\x83\x02"
     assert second == b"\x00\x02\x00\x00\x00\x03\x01\x83\x02"
     assert device.connections == 1
+
+
+async def send_raw(bridge, data):
+    """Send bytes and return what comes back until the proxy closes"""
+    reader, writer = await asyncio.open_connection(*bridge.address)
+    try:
+        writer.write(data)
+        await writer.drain()
+        return await asyncio.wait_for(reader.read(), 2)
+    except ConnectionError:
+        # closed by the proxy before or while we were sending
+        return b""
+    finally:
+        writer.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"GET / HTTP/1.1\r\nHost: plc\r\n\r\n",
+        b"SSH-2.0-OpenSSH_9.2\r\n",
+        b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03" + 40 * b"\x00",
+        # modbus header, but the length field is impossible
+        b"\x00\x01\x00\x00\x00\x00",
+        b"\x00\x01\x00\x00\x00\x01\x01",
+        b"\x00\x01\x00\x00\x01\x2c" + 300 * b"\x00",
+    ],
+)
+async def test_what_is_not_modbus_never_reaches_the_device(device, bridge, data):
+    proxy = await bridge(modbus={"timeout": 1})
+    assert await send_raw(proxy, data) == b""
+    assert device.connections == 0
+    assert device.requests == []
+    assert proxy._stats["rejected"] == 1
+    # the proxy still serves modbus clients
+    (reply,) = await ask(proxy, read_request(1))
+    assert reply[:2] == b"\x00\x01"
+
+
+@pytest.mark.asyncio
+async def test_longest_modbus_request_passes(device, bridge):
+    proxy = await bridge()
+    data = bytes([1, 16]) + 251 * b"\x00"
+    request = b"\x00\x09\x00\x00" + len(data).to_bytes(2, "big") + data
+    assert len(data) == 253 and len(request) == 259
+    await ask(proxy, request)
+    assert device.requests == [request]
+    assert proxy._stats["rejected"] == 0
+
+
+def test_parse_networks():
+    assert parse_networks(None) == []
+    assert [str(n) for n in parse_networks("10.10.20.150")] == ["10.10.20.150/32"]
+    networks = parse_networks(["10.10.20.150", "192.168.3.7/24", " fd00::/8 "])
+    assert [str(n) for n in networks] == [
+        "10.10.20.150/32",
+        "192.168.3.0/24",
+        "fd00::/8",
+    ]
+    with pytest.raises(ValueError):
+        parse_networks(["plc1.acme.org"])
+
+
+@pytest.mark.asyncio
+async def test_everybody_may_connect_by_default(device, bridge):
+    proxy = await bridge()
+    assert proxy.allowed("203.0.113.9")
+    await ask(proxy, read_request(1))
+    assert len(device.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed", [["127.0.0.1"], ["10.1.2.3", "127.0.0.0/8"]])
+async def test_allowed_client_is_served(device, bridge, allowed):
+    proxy = await bridge(allowed_clients=allowed)
+    await ask(proxy, read_request(1))
+    assert len(device.requests) == 1
+    assert proxy._stats["refused"] == 0
+
+
+@pytest.mark.asyncio
+async def test_client_which_is_not_allowed_is_refused(device, bridge):
+    proxy = await bridge(allowed_clients=["10.1.2.3", "192.168.0.0/16", "fd00::/8"])
+    assert not proxy.allowed("127.0.0.1")
+    assert not proxy.allowed("not an address")
+    assert proxy.allowed("192.168.44.1")
+    assert proxy.allowed("fd00::1")
+    assert await send_raw(proxy, read_request(1)) == b""
+    assert device.connections == 0
+    assert device.requests == []
+    assert proxy._stats["refused"] == 1

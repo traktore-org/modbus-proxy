@@ -131,6 +131,9 @@ devices:
     192.168.1.20:
       cache_ttl: 30
       priority: low
+  allowed_clients:                 # nobody else may connect
+    - 192.168.1.10
+    - 192.168.1.0/28
   error_reply: true                # tell clients when the device did not answer
   stats_interval: 300              # log a summary every 5 minutes
 ```
@@ -144,8 +147,14 @@ devices:
 | `request_delay` | `modbus` | 0 | seconds between two requests to the device |
 | `cache_ttl` | device | 0 | seconds a read is answered from memory |
 | `clients` | device | none | `cache_ttl` and `priority` per client address |
+| `allowed_clients` | device | all | addresses and networks which may connect |
 | `error_reply` | device | false | answer with a modbus exception if the device stays silent |
 | `stats_interval` | device | 0 | seconds between two summaries in the log |
+
+**Allowed clients** (`allowed_clients`). A list of addresses and networks
+(`192.168.1.0/24`). Everybody else is disconnected at once. Without the list
+everybody may connect. Requests which are not modbus TCP (a browser, a port
+scanner, a health check) are always closed and never sent to the device.
 
 **Cache** (`cache_ttl`, seconds). A read (function codes 1 to 4) which was
 answered less than `cache_ttl` seconds ago is answered from memory. The same
